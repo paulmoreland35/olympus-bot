@@ -208,13 +208,18 @@ MAX_DAILY_DRAWDOWN_PCT = float(os.getenv("MAX_DAILY_DRAWDOWN_PCT", "0.07"))
 # that stopped the loop from reading positions at all (breaking trailing).
 TRAILING_POLL_SEC = int(os.getenv("TRAILING_POLL_SEC", "8"))
 
-# Master pause switch — set TRADING_PAUSED=true to stop new trades from
-# both the webhook and the autonomous scanner without touching TradingView
-# alerts or redeploying. Existing open positions still get managed by the
-# trailing loop (SL/TP still apply) — this only blocks new entries.
-TRADING_PAUSED = os.getenv("TRADING_PAUSED", "false").strip().lower() == "true"
-if TRADING_PAUSED:
-    logger.warning("[Pause] TRADING_PAUSED is set — no new trades will be placed.")
+# Master pause switch — stops new trades from both the webhook and the
+# autonomous scanner without touching TradingView alerts. Existing open
+# positions still get managed by the trailing loop (SL/TP still apply) —
+# this only blocks new entries. See pause_state.py: the TRADING_PAUSED env
+# var only takes effect on a redeploy, so use the /pause and /resume
+# endpoints below instead — they flip a flag in the running process
+# immediately and persist it to disk so it survives restarts too.
+from pause_state import is_trading_paused, set_paused, TRADING_PAUSED_ENV
+if TRADING_PAUSED_ENV:
+    logger.warning("[Pause] TRADING_PAUSED env var is set — no new trades will be placed.")
+if is_trading_paused():
+    logger.warning("[Pause] Trading is paused — no new trades will be placed until /resume is called.")
 
 # Direction filter — set LONGS_ONLY=true to ignore every SELL signal (both
 # webhook and scanner). Shorts systematically underperform longs on trending
@@ -718,6 +723,7 @@ def health():
         "commit":              commit,
         "trade_log_path":      log_path,
         "trade_log_persistent": not log_path.startswith("/tmp"),
+        "trading_paused":      is_trading_paused(),
     }), 200
 
 # ------------------------------------------------------------------
@@ -1130,6 +1136,38 @@ def quote_test():
         out["error"] = str(e)
     return jsonify(out), 200
 
+@app.route("/pause", methods=["POST", "GET"])
+def pause_trading():
+    """
+    Instantly stop new trades (webhook + scanner) without a redeploy.
+    Flips an in-process flag immediately and persists it to disk next to
+    the trade log, so it survives restarts too. Secret-protected.
+    """
+    secret = request.args.get("secret") or (request.get_json(silent=True) or {}).get("secret")
+    if WEBHOOK_SECRET and secret != WEBHOOK_SECRET:
+        return jsonify({"error": "Unauthorized"}), 401
+    set_paused(True)
+    logger.warning("[Pause] Trading paused via /pause endpoint — no new trades will be placed.")
+    return jsonify({"status": "paused", "trading_paused": True}), 200
+
+@app.route("/resume", methods=["POST", "GET"])
+def resume_trading():
+    """
+    Undo /pause. If TRADING_PAUSED env var is also set to true, trading
+    stays paused until that's cleared (and redeployed) too.
+    """
+    secret = request.args.get("secret") or (request.get_json(silent=True) or {}).get("secret")
+    if WEBHOOK_SECRET and secret != WEBHOOK_SECRET:
+        return jsonify({"error": "Unauthorized"}), 401
+    set_paused(False)
+    logger.warning("[Pause] Trading resumed via /resume endpoint.")
+    return jsonify({
+        "status": "resumed",
+        "trading_paused": is_trading_paused(),
+        "note": None if not TRADING_PAUSED_ENV else
+                "TRADING_PAUSED env var is still true — trading stays paused until that's cleared and redeployed.",
+    }), 200
+
 @app.route("/last-webhook", methods=["GET"])
 def last_webhook():
     """
@@ -1482,8 +1520,8 @@ def webhook():
 
     # 4b. Paused — signal received and forwarded to any partners, but this
     # account itself takes no new trade.
-    if TRADING_PAUSED:
-        logger.info(f"[Pause] Signal {action.upper()} {ticker} received but TRADING_PAUSED — no order placed.")
+    if is_trading_paused():
+        logger.info(f"[Pause] Signal {action.upper()} {ticker} received but trading is paused — no order placed.")
         return jsonify({"status": "paused", "note": "Trading is paused on this account — no order placed.",
                         "ticker": ticker, "action": action}), 200
 

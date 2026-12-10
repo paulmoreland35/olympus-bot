@@ -23,6 +23,7 @@ import pandas as pd
 from twelvedata import TDClient
 
 from risk import calculate_lots
+from pause_state import is_trading_paused
 
 logger = logging.getLogger(__name__)
 
@@ -377,8 +378,8 @@ def run_scanner(client=None):
                     f"Score: {score}/8 | Entry: {entry} | SL: {sl:.4f} | TP: {tp:.4f}"
                 )
 
-                if os.getenv("TRADING_PAUSED", "false").strip().lower() == "true":
-                    logger.info(f"[Scanner] TRADING_PAUSED — signal found but no order placed for {broker_symbol}.")
+                if is_trading_paused():
+                    logger.info(f"[Scanner] Trading paused — signal found but no order placed for {broker_symbol}.")
                     SCANNER_STATUS["last_signal"] = f"{action.upper()} {broker_symbol} @ {entry} (score {score}/8) — PAUSED, not placed"
                     continue
 
