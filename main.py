@@ -199,8 +199,19 @@ def _detect_source(raw_body, data):
 
 # Daily drawdown limit — bot stops taking new trades for the rest of the day
 # once account balance drops this % below the day's opening balance.
-# e.g. 0.07 = halt if down 7% on the day.
-MAX_DAILY_DRAWDOWN_PCT = float(os.getenv("MAX_DAILY_DRAWDOWN_PCT", "0.07"))
+# e.g. 0.15 = halt if down 15% on the day. With BOT_ONLY_DRAWDOWN on (the
+# default), this is measured against scanner/bot trades' own realized P&L.
+MAX_DAILY_DRAWDOWN_PCT = float(os.getenv("MAX_DAILY_DRAWDOWN_PCT", "0.15"))
+
+# Max scanner-placed trades allowed open at the same time. Manual trades on
+# the same account don't count. Reinstated after unbounded stacking (removed
+# entirely per an earlier request) was the direct trigger for the October
+# wipeout.
+MAX_OPEN_SCANNER_TRADES = int(os.getenv("MAX_OPEN_SCANNER_TRADES", "5"))
+
+# Consecutive scanner-trade losses (win or breakeven resets the count) before
+# pausing new trades for the rest of the session.
+MAX_SCANNER_LOSS_STREAK = int(os.getenv("MAX_SCANNER_LOSS_STREAK", "5"))
 
 # How often the trailing loop polls open positions (seconds).
 # 8s balances catching fast scalps against TradeLocker's rate limit on the
@@ -215,7 +226,7 @@ TRAILING_POLL_SEC = int(os.getenv("TRAILING_POLL_SEC", "8"))
 # var only takes effect on a redeploy, so use the /pause and /resume
 # endpoints below instead — they flip a flag in the running process
 # immediately and persist it to disk so it survives restarts too.
-from pause_state import is_trading_paused, set_paused, TRADING_PAUSED_ENV
+from pause_state import is_trading_paused, set_paused, pause_if_not_already, pause_info, TRADING_PAUSED_ENV
 if TRADING_PAUSED_ENV:
     logger.warning("[Pause] TRADING_PAUSED env var is set — no new trades will be placed.")
 if is_trading_paused():
@@ -365,6 +376,31 @@ def _record_bot_close(position_id: str, pnl: float):
                 f"bot day P&L now ${running:,.2f}.")
 
 
+_scanner_loss_streak = 0
+
+
+def _record_scanner_trade_outcome(pnl: float):
+    """
+    Consecutive-loss circuit breaker for scanner trades only — a win or
+    breakeven resets the streak, a loss extends it, and hitting
+    MAX_SCANNER_LOSS_STREAK pauses new trades for the rest of the session
+    (auto-clears at the next calendar day, same as the daily drawdown halt).
+    """
+    global _scanner_loss_streak
+    with _drawdown_lock:
+        if pnl is not None and pnl < 0:
+            _scanner_loss_streak += 1
+        elif pnl is not None and pnl > 0:
+            _scanner_loss_streak = 0
+        streak = _scanner_loss_streak
+    if streak >= MAX_SCANNER_LOSS_STREAK:
+        if pause_if_not_already("loss_streak"):
+            logger.warning(
+                f"[LossStreak] {streak} consecutive scanner-trade losses — "
+                f"pausing new trades until the next session."
+            )
+
+
 def _link_trade_position(client, trade_id: str, ticker: str, action: str,
                           entry: float = 0, tp1: float = 0):
     """
@@ -505,7 +541,7 @@ def _is_halted(current_balance: float) -> tuple[bool, str]:
         # multiple of the normal limit — wide enough to never trip on
         # ordinary manual trading, but tight enough to catch exactly the
         # silent-tracking-failure scenario that let a 35% loss go uncaught.
-        hard_mult = float(os.getenv("HARD_BACKSTOP_MULT", "2.5"))
+        hard_mult = float(os.getenv("HARD_BACKSTOP_MULT", "1.5"))
         hard_loss_pct = (open_bal - current_balance) / open_bal
         if hard_loss_pct >= limit * hard_mult:
             reason = (
@@ -657,8 +693,14 @@ def _trailing_loop():
                     trade_log.log_exit(pid, exit_price, last_pnl, reason)
 
                     # Bot-only drawdown: if this was a bot-owned position,
-                    # add its realized P&L to today's bot tally.
+                    # add its realized P&L to today's bot tally. Check
+                    # ownership before _record_bot_close pops it, so the
+                    # loss-streak breaker below only ever counts scanner
+                    # trades, never the user's own manual trades.
+                    was_bot_position = str(pid) in _bot_positions
                     _record_bot_close(str(pid), last_pnl)
+                    if was_bot_position:
+                        _record_scanner_trade_outcome(last_pnl)
 
             # Update previous position map
             prev_pos_map = {p["id"]: p for p in positions}
@@ -723,7 +765,7 @@ def health():
         "commit":              commit,
         "trade_log_path":      log_path,
         "trade_log_persistent": not log_path.startswith("/tmp"),
-        "trading_paused":      is_trading_paused(),
+        **pause_info(),
     }), 200
 
 # ------------------------------------------------------------------
@@ -1547,7 +1589,29 @@ def webhook():
     halted, halt_reason = _is_halted(balance)
     if halted:
         logger.warning(f"[Drawdown] TRADE BLOCKED — {halt_reason}")
+        # Persist the halt so a restart mid-day can't silently clear it (the
+        # balance-based check above is otherwise stateless across restarts)
+        # — it self-clears at the next session the same way a loss-streak
+        # pause does.
+        pause_if_not_already("daily_drawdown")
         return jsonify({"status": "blocked", "reason": halt_reason}), 403
+
+    # 6b. Max concurrent scanner trades — caps how many bot-placed trades
+    # can be open at once (manual trades on the same account don't count;
+    # trade_log only ever holds an "open" entry for trades this bot itself
+    # placed). Reinstated after the October incident, where removing this
+    # entirely let positions stack unboundedly on the same ticker.
+    open_scanner_trades = len(trade_log.get_open_trades())
+    if open_scanner_trades >= MAX_OPEN_SCANNER_TRADES:
+        logger.warning(
+            f"[Concurrency] TRADE BLOCKED — {open_scanner_trades} scanner trades "
+            f"already open (limit {MAX_OPEN_SCANNER_TRADES})."
+        )
+        return jsonify({
+            "status": "blocked",
+            "reason": f"{open_scanner_trades} scanner trades already open "
+                      f"(limit {MAX_OPEN_SCANNER_TRADES}).",
+        }), 403
 
     # Per-indicator fixed-point SL/TP — scoped to whichever indicator this
     # signal is actually from (via raw text match or explicit "source"
